@@ -91,7 +91,32 @@ function visitor(){
  const intro=first?cast[0][2]:pick([cast[who][2],cast[who][4]]);
  s.v={id:++s.uid,i,who,ask,min,actual,good,scam,honest,rush,bluff,smooth:Math.random()<[.14,.36,.56][l],origin:Math.floor(Math.random()*4),slip:scam&&Math.random()<[.78,.6,.42][l],asked:[],intro,bid:round(ask*.7),tries:l===2?2:3,clue:Math.random()<.77-l*.08?good:!good,fine:Math.random()<.91-l*.06?good:!good,checks:[],speech:intro,reply:ask};s.no++
 }
-try{s=JSON.parse(PikabuSave.getItem(key))}catch{}if(!s)fresh();
+const reserveKey=key+'-backup';
+let saveReadFailed=false,lastConfirmed=null;
+function readSave(raw){
+ try{
+ const d=JSON.parse(raw);
+ if(!d||typeof d!=='object'||Array.isArray(d)||!d.v||typeof d.v!=='object'||Array.isArray(d.v)||
+ !Number.isFinite(d.cash)||!Number.isInteger(d.day)||d.day<1||!Number.isInteger(d.no)||d.no<1||d.no>5||
+ !Number.isInteger(d.v.i)||!types[d.v.i]||!Number.isInteger(d.v.who)||!cast[d.v.who]||
+ ![d.owned,d.stock,d.history,d.bag,d.v.checks].every(Array.isArray)||
+ ![d.stock,d.tickets??[]].every(a=>Array.isArray(a)&&a.every(x=>x&&Number.isInteger(x.i)&&types[x.i]&&Array.isArray(x.checks)))||
+ ![d.v.asked,d.queue,d.book,d.mail].every(x=>x==null||Array.isArray(x)))return null;
+ return d;
+ }catch{return null}
+}
+try{
+ const main=PikabuSave.getItem(key);
+ s=readSave(main);
+ if(s)lastConfirmed=main;
+ else{
+  const reserve=PikabuSave.getItem(reserveKey);
+  s=readSave(reserve);
+  if(s)lastConfirmed=reserve;
+  else if(main!==null&&!PikabuSave.cloud)try{PikabuSave.setItem(key+'-corrupt',main)}catch{}
+ }
+}catch{saveReadFailed=true;}
+if(!s)fresh();
 s.mode??=-1;s.v.asked??=[];s.v.intro??=s.v.speech;s.v.origin??=0;
 
 tools.push(['Карманные весы',650,'Сравнивают массу с эталоном при осмотре металла. Совпадение веса не гарантирует подлинность.'],['Витрина с подсветкой',2400,'Освещает прилавок. Покупатели дают на 6% больше.'],['Ремонт помещения',3600,'Утеплённое окно экономит 200 ₽ в каждую смену.']);
@@ -161,7 +186,34 @@ function task(){
  return ''
 }
 
-function save(){s.rev=Date.now();schedule();try{PikabuSave.setItem(key,JSON.stringify(s))}catch{failed=true}}
+let queuedSave=null,flushTimer=0,flushRunning=false,lastFlush=-Infinity;
+function scheduleCloud(){
+ if(flushRunning||flushTimer||saveReadFailed||!queuedSave)return;
+ flushTimer=setTimeout(flushCloud,Math.max(0,3200-(performance.now()-lastFlush)));
+}
+async function flushCloud(){
+ flushTimer=0;
+ if(saveReadFailed||PikabuSave.locked||!queuedSave)return;
+ const snapshot=queuedSave;
+ queuedSave=null;flushRunning=true;lastFlush=performance.now();
+ try{
+  PikabuSave.setItem(reserveKey,lastConfirmed??snapshot);
+  PikabuSave.setItem(key,snapshot);
+  if(await PikabuSave.confirm()){lastConfirmed=snapshot;failed=false}
+  else failed=true;
+ }catch{failed=true;PikabuSave.unconfirmed()}
+ finally{flushRunning=false;if(queuedSave){PikabuSave.pending();scheduleCloud()}}
+}
+function save(){
+ if(saveReadFailed||PikabuSave.locked)return;
+ s.rev=Date.now();const snapshot=JSON.stringify(s);
+ if(PikabuSave.cloud){queuedSave=snapshot;PikabuSave.pending();scheduleCloud();return}
+ try{
+  PikabuSave.setItem(key,snapshot);
+  try{PikabuSave.setItem(reserveKey,lastConfirmed??snapshot)}catch{}
+  lastConfirmed=snapshot;failed=false;
+ }catch{failed=true}
+}
 function note(m){clearTimeout(timer);$('#toast').textContent=m;timer=setTimeout(()=>$('#toast').textContent='',2900)}
 s.music??=s.sound?30:0;
 s.effects??=s.sound?65:0;
@@ -307,39 +359,22 @@ document.addEventListener('click',e=>{
  if(a==='new'){m.close();fresh();initTrade();tab=0}
  render()
 });
-let ready=false,sdk,player,paused=false,playing=false,canSync=false,flushId,sending=false,dirty=false;
-async function flush(){
- if(!canSync||sending||!dirty)return;
- sending=true;dirty=false;
- try{await player.setData({pawn90:JSON.parse(JSON.stringify(s))})}catch{canSync=false}
- sending=false;if(dirty)schedule()
-}
-function schedule(){dirty=true;if(canSync){clearTimeout(flushId);flushId=setTimeout(flush,1500)}}
-function lifecycle(){
- const on=!paused&&!document.hidden&&!away;
- if(!on)flush();
- if(ready&&sdk&&on!==playing){playing=on;sdk.features?.GameplayAPI?.[on?'start':'stop']?.()}
- syncAudio()
-}
+let paused=false;
+function lifecycle(){syncAudio()}
 function freeze(x){paused=x;$('#app').inert=x;$('#modal').inert=x;lifecycle()}
 document.addEventListener('visibilitychange',lifecycle);
 window.addEventListener('pagehide',lifecycle);window.addEventListener('pageshow',lifecycle);
 document.addEventListener('contextmenu',e=>{if(e.target.tagName!=='INPUT')e.preventDefault()});
-function timeout(task,ms){return Promise.race([task,new Promise((_,no)=>setTimeout(()=>no(Error('timeout')),ms))])}
 async function boot(){
- if(window.YaGames)try{
- sdk=await timeout(YaGames.init(),5000);
- sdk.on('game_api_pause',()=>freeze(true));sdk.on('game_api_resume',()=>freeze(false));
- try{
- player=await timeout(sdk.getPlayer(),2500);
- const d=(await timeout(player.getData(['pawn90']),2500))?.pawn90;
- if(d?.rev>s.rev&&d.v&&Array.isArray(d.stock)&&Array.isArray(d.owned)&&Number.isFinite(d.cash)){s=d;initTrade()}
- canSync=true
- }catch{}
- }catch{}
+ if(saveReadFailed){
+  const app=$('#app');app.textContent='';
+  const msg=document.createElement('p');msg.setAttribute('role','alert');msg.textContent='Не удалось прочитать сохранение. Прогресс не перезаписан. Проверьте соединение и обновите игру.';
+  const retry=document.createElement('button');retry.type='button';retry.textContent='Обновить игру';retry.addEventListener('click',()=>location.reload());
+  app.append(msg,retry);PikabuGameReady(false);return
+ }
  render();
  await Promise.all([art[s.v.who],goods[s.v.i]].map(src=>{let im=new Image();im.src=src;return im.decode().catch(()=>{})}));
- sdk?.features?.LoadingAPI?.ready();ready=true;lifecycle();window.addEventListener('pikabu-session-locked',()=>freeze(true));PikabuGameReady()
+ lifecycle();window.addEventListener('pikabu-session-locked',()=>freeze(true));PikabuGameReady()
 }
 
 boot()
